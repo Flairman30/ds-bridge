@@ -1,5 +1,8 @@
 import asyncio
+import fcntl
 import glob
+import hashlib
+import io
 import json
 import os
 import pwd
@@ -7,13 +10,19 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
+import urllib.request
+import zipfile
 
 import decky
 
 RULES_DST = "/etc/udev/rules.d/99-ds-bridge.rules"
 PY = "/usr/bin/python3"
 SONY = 0x054C
-DEFAULTS = {"auto": True, "selected": "", "enabled": [], "manual": []}
+REPO = "Flairman30/ds-bridge"
+ASSET = "DS-Bridge-decky.zip"
+DEFAULTS = {"auto": True, "selected": "", "enabled": [], "manual": [],
+            "audio_mode": "off", "prev_sink": ""}
 
 
 def _clean_env():
@@ -22,6 +31,22 @@ def _clean_env():
     for k in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH"):
         env.pop(k, None)
     return env
+
+
+def _http(url, limit=30 * 1024 * 1024):
+    if not url.startswith("https://"):
+        raise ValueError("solo se permite HTTPS")
+    req = urllib.request.Request(url, headers={"User-Agent": "ds-bridge-decky",
+                                               "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("archivo demasiado grande")
+    return data
+
+
+def _ver(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
 
 
 def _hid_nodes():
@@ -37,6 +62,9 @@ def _hid_nodes():
 
 class Plugin:
     proc = None
+    audio_proc = None
+    update_info = None
+    audio_msg = ""
 
     # ---- utilidades
     def _user(self):
@@ -79,6 +107,7 @@ class Plugin:
 
     # ---- ciclo de vida
     async def _unload(self):
+        await self._bt_stop()
         await self._stop_all()
 
     def _running(self):
@@ -142,6 +171,7 @@ class Plugin:
             "selected": s["selected"], "games": games,
             "perms": os.path.exists(RULES_DST),
             "descriptor": os.path.exists(os.path.join(conf, "ds4.rd")),
+            "version": self._version(),
         }
 
     async def set_auto(self, value: bool):
@@ -194,6 +224,195 @@ class Plugin:
         else:
             await self._stop_all()
         return True
+
+    # ---- audio del mando (todo el sonido de la Deck al altavoz o al jack del DS4)
+    def _user_cmd(self, *cmd):
+        name, uid, home = self._user()
+        return ["runuser", "-u", name, "--", "env", f"HOME={home}",
+                f"XDG_RUNTIME_DIR=/run/user/{uid}", *cmd]
+
+    def _pactl(self, *args):
+        r = subprocess.run(self._user_cmd("pactl", *args), capture_output=True, text=True,
+                           env=_clean_env())
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    def _sony_sink(self):
+        for line in self._pactl("list", "short", "sinks").splitlines():
+            parts = line.split("\t")
+            if len(parts) > 1 and "Sony" in parts[1]:
+                return parts[1]
+        return ""
+
+    def _find_pad(self, bus):
+        # Mando real (no el virtual de UHID) por USB (bus 3) o Bluetooth (bus 5).
+        for dev, b, vid, pid in _hid_nodes():
+            if b == bus and vid == SONY and pid in (0x05C4, 0x09CC):
+                real = os.path.realpath("/sys/class/hidraw/" + os.path.basename(dev))
+                if "/virtual/" not in real:
+                    return dev
+        return ""
+
+    def _usb_route(self, route):
+        # 3 = altavoz (canal derecho), 0 = jack. Hay que fijar antes el volumen del altavoz.
+        dev = self._find_pad(3)
+        if not dev:
+            return False
+        fd = os.open(dev, os.O_RDWR)
+        try:
+            if route == 3:
+                r = bytearray(32)
+                r[0], r[1], r[22], r[23] = 5, 0x80, 0x4F, 0x85
+                os.write(fd, bytes(r))
+            fcntl.ioctl(fd, 0xC0034806, bytes([0xE0, 0, route]))   # HIDIOCSFEATURE(3)
+        finally:
+            os.close(fd)
+        return True
+
+    def _bt_running(self):
+        return self.audio_proc is not None and self.audio_proc.poll() is None
+
+    async def _bt_stop(self):
+        if self._bt_running():
+            self.audio_proc.terminate()
+            try:
+                self.audio_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.audio_proc.kill()
+        self.audio_proc = None
+
+    async def audio_get(self):
+        s = self._settings()
+        sink = "ds4bt_speaker" if self._bt_running() else self._sony_sink()
+        vol = None
+        if sink:
+            m = re.search(r"(\d+)%", self._pactl("get-sink-volume", sink))
+            vol = int(m.group(1)) if m else None
+        return {"mode": s["audio_mode"], "usb": bool(self._find_pad(3)),
+                "bt": bool(self._find_pad(5)), "volume": vol, "msg": self.audio_msg}
+
+    async def audio_set_mode(self, mode: str):
+        s = self._settings()
+        self.audio_msg = ""
+        await self._bt_stop()
+        if mode == "off":
+            if self._find_pad(3):
+                self._usb_route(0)
+            if s["prev_sink"]:
+                self._pactl("set-default-sink", s["prev_sink"])
+            s["audio_mode"] = "off"
+            self._save(s)
+            return True
+        prev = self._pactl("get-default-sink")
+        if self._find_pad(3):                       # cable USB
+            self._usb_route(3 if mode == "speaker" else 0)
+            await asyncio.sleep(0.5)
+            sink = self._sony_sink()
+        elif self._find_pad(5):                     # Bluetooth (experimental)
+            if self._running():
+                self.audio_msg = "Detén el bridge antes de usar el audio por Bluetooth."
+                return False
+            dev = self._find_pad(5)
+            subprocess.run(["setfacl", "-m", f"u:{self._user()[0]}:rw", dev], env=_clean_env())
+            script = os.path.join(decky.DECKY_PLUGIN_DIR, "defaults", "bt_speaker.py")
+            os.makedirs(decky.DECKY_PLUGIN_LOG_DIR, exist_ok=True)
+            log = open(os.path.join(decky.DECKY_PLUGIN_LOG_DIR, "bt_speaker.log"), "ab")
+            self.audio_proc = subprocess.Popen(
+                self._user_cmd(PY, script, "run", "--target", "speaker" if mode == "speaker" else "jack",
+                               "--volume", "79"), stdout=log, stderr=log, env=_clean_env())
+            sink = ""
+            for _ in range(20):
+                await asyncio.sleep(0.3)
+                if "ds4bt_speaker" in self._pactl("list", "short", "sinks"):
+                    sink = "ds4bt_speaker"
+                    break
+        else:
+            self.audio_msg = "No hay un DualShock 4 conectado."
+            return False
+        if not sink:
+            self.audio_msg = "No se encontró la salida de audio del mando."
+            await self._bt_stop()
+            return False
+        if prev and prev != sink and "Sony" not in prev and prev != "ds4bt_speaker":
+            s["prev_sink"] = prev
+        s["audio_mode"] = mode
+        self._save(s)
+        self._pactl("set-default-sink", sink)
+        return True
+
+    async def audio_set_volume(self, percent: int):
+        sink = "ds4bt_speaker" if self._bt_running() else self._sony_sink()
+        if not sink:
+            return False
+        self._pactl("set-sink-volume", sink, f"{max(0, min(100, int(percent)))}%")
+        return True
+
+    # ---- actualizaciones desde GitHub Releases
+    def _version(self):
+        try:
+            return json.load(open(os.path.join(decky.DECKY_PLUGIN_DIR, "package.json")))["version"]
+        except Exception:
+            return "0.0.0"
+
+    async def update_check(self):
+        out = {"current": self._version(), "latest": "", "available": False, "notes": "", "error": ""}
+        self.update_info = None
+        loop = asyncio.get_running_loop()
+        try:
+            rel = json.loads(await loop.run_in_executor(
+                None, _http, f"https://api.github.com/repos/{REPO}/releases/latest"))
+            assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
+            out["latest"] = rel.get("tag_name", "").lstrip("v")
+            out["notes"] = (rel.get("body") or "")[:300]
+            if ASSET not in assets or ASSET + ".sha256" not in assets:
+                out["error"] = "La release no trae el paquete y su suma SHA-256."
+            elif _ver(out["latest"]) > _ver(out["current"]):
+                out["available"] = True
+                self.update_info = {"zip": assets[ASSET], "sha": assets[ASSET + ".sha256"]}
+        except Exception as e:
+            out["error"] = f"No se pudo consultar GitHub: {e}"
+        return out
+
+    def _apply_zip(self, data):
+        z = zipfile.ZipFile(io.BytesIO(data))
+        top = "DS Bridge/"
+        names = z.namelist()
+        for n in names:
+            if n.startswith("/") or ".." in n.split("/") or not n.startswith(top):
+                raise ValueError("el paquete tiene rutas no validas")
+        for need in ("plugin.json", "main.py", "package.json", "dist/index.js"):
+            if top + need not in names:
+                raise ValueError(f"falta {need} en el paquete")
+        if json.loads(z.read(top + "plugin.json")).get("name") != "DS Bridge":
+            raise ValueError("el paquete no es el plugin esperado")
+        tmp = tempfile.mkdtemp(prefix="dsb-")
+        z.extractall(tmp)
+        src, dst = os.path.join(tmp, "DS Bridge"), decky.DECKY_PLUGIN_DIR
+        backup = os.path.join(tmp, "backup")
+        shutil.copytree(dst, backup)
+        try:
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        except Exception:
+            shutil.copytree(backup, dst, dirs_exist_ok=True)
+            raise
+
+    async def update_install(self):
+        info = self.update_info
+        if not info:
+            return {"ok": False, "error": "Primero busca actualizaciones."}
+        loop = asyncio.get_running_loop()
+        try:
+            data = await loop.run_in_executor(None, _http, info["zip"])
+            want = (await loop.run_in_executor(None, _http, info["sha"])).decode().split()[0].lower()
+            if hashlib.sha256(data).hexdigest() != want:
+                raise ValueError("la suma SHA-256 no coincide")
+            await self._bt_stop()
+            await self._stop_all()
+            self._apply_zip(data)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        subprocess.Popen(["sh", "-c", "sleep 2; systemctl restart plugin_loader"],
+                         env=_clean_env(), start_new_session=True)
+        return {"ok": True}
 
     async def install_perms(self):
         src = os.path.join(decky.DECKY_PLUGIN_DIR, "defaults", "99-ds-bridge.rules")

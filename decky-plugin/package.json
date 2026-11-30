@@ -1,6 +1,6 @@
 {
   "name": "ds-bridge-decky",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Decky panel for ds-bridge",
   "type": "module",
   "scripts": { "build": "rollup -c", "watch": "rollup -c -w" },

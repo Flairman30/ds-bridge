@@ -1,7 +1,7 @@
 import { callable, definePlugin, toaster } from "@decky/api";
 import {
   ButtonItem, ConfirmModal, DropdownItem, Field, PanelSection, PanelSectionRow,
-  TextField, ToggleField, showModal,
+  SliderField, TextField, ToggleField, showModal,
 } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { FaGamepad } from "react-icons/fa";
@@ -13,7 +13,7 @@ type Game = { name: string; note: string; manual: boolean; enabled: boolean };
 type Pad = { path: string; kind: string; battery?: { pct: number; charging: boolean } | null };
 type State = {
   running: boolean; pads: Pad[]; auto: boolean; selected: string; games: Game[];
-  perms: boolean; descriptor: boolean;
+  perms: boolean; descriptor: boolean; version: string;
 };
 
 const getState = callable<[], State>("get_state");
@@ -25,6 +25,13 @@ const setRunning = callable<[boolean], boolean>("set_running");
 const installPerms = callable<[], boolean>("install_perms");
 const captureDescriptor = callable<[], string>("capture_descriptor");
 const gameEvent = callable<[string, boolean], boolean>("game_event");
+type Audio = { mode: string; usb: boolean; bt: boolean; volume: number | null; msg: string };
+const audioGet = callable<[], Audio>("audio_get");
+const audioSetMode = callable<[string], boolean>("audio_set_mode");
+const audioSetVolume = callable<[number], boolean>("audio_set_volume");
+type Upd = { current: string; latest: string; available: boolean; notes: string; error: string };
+const updateCheck = callable<[], Upd>("update_check");
+const updateInstall = callable<[], { ok: boolean; error?: string }>("update_install");
 
 function AddGame({ closeModal, onAdd }: { closeModal?: () => void; onAdd: (n: string) => void }) {
   const [v, setV] = useState("");
@@ -44,7 +51,12 @@ function AddGame({ closeModal, onAdd }: { closeModal?: () => void; onAdd: (n: st
 
 function Content() {
   const [st, setSt] = useState<State | null>(null);
-  const refresh = async () => { try { setSt(await getState()); } catch {} };
+  const [au, setAu] = useState<Audio | null>(null);
+  const [up, setUp] = useState<Upd | null>(null);
+  const refresh = async () => {
+    try { setSt(await getState()); } catch {}
+    try { setAu(await audioGet()); } catch {}
+  };
 
   useEffect(() => {
     refresh();
@@ -114,7 +126,28 @@ function Content() {
       </PanelSection>
 
       <PanelSection title="Audio del mando">
-        <PanelSectionRow><Field label="Estado" focusable>En desarrollo</Field></PanelSectionRow>
+        <PanelSectionRow>
+          <Field label="Conexión" focusable>
+            {au?.usb ? "Cable USB" : au?.bt ? "Bluetooth (experimental)" : "Sin mando"}
+          </Field>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem label="Salida de audio"
+            rgOptions={[
+              { data: "off", label: "Apagado" },
+              { data: "speaker", label: "Altavoz del mando" },
+              { data: "jack", label: "Jack del mando" },
+            ]}
+            selectedOption={au?.mode ?? "off"}
+            onChange={async (o) => { await audioSetMode(o.data); refresh(); }} />
+        </PanelSectionRow>
+        {au?.mode !== "off" && (
+          <PanelSectionRow>
+            <SliderField label="Volumen" value={au?.volume ?? 50} min={0} max={100} step={5}
+              showValue onChange={(v) => { audioSetVolume(v); }} />
+          </PanelSectionRow>
+        )}
+        {au?.msg ? <PanelSectionRow><Field label="Aviso" focusable>{au.msg}</Field></PanelSectionRow> : null}
       </PanelSection>
 
       <PanelSection title="Configuración">
@@ -134,6 +167,36 @@ function Content() {
           <ToggleField label="Probar bridge ahora" checked={st.running}
             onChange={async (v) => { await setRunning(v); refresh(); }} />
         </PanelSectionRow>
+      </PanelSection>
+      <PanelSection title="Actualizaciones">
+        <PanelSectionRow>
+          <Field label="Versión instalada" focusable>{st.version}</Field>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={async () => setUp(await updateCheck())}>
+            Buscar actualización
+          </ButtonItem>
+        </PanelSectionRow>
+        {up?.error ? <PanelSectionRow><Field label="Aviso" focusable>{up.error}</Field></PanelSectionRow> : null}
+        {up && !up.error && !up.available && up.latest ? (
+          <PanelSectionRow><Field label="Estado" focusable>Estás al día ({up.latest})</Field></PanelSectionRow>
+        ) : null}
+        {up?.available ? (
+          <>
+            <PanelSectionRow>
+              <Field label={`Nueva versión ${up.latest}`} description={up.notes} focusable />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem layout="below"
+                onClick={async () => {
+                  const r = await updateInstall();
+                  toaster.toast({ title: "DS Bridge", body: r.ok ? "Actualizado. Reiniciando Decky…" : `Error: ${r.error}` });
+                }}>
+                Instalar y reiniciar
+              </ButtonItem>
+            </PanelSectionRow>
+          </>
+        ) : null}
       </PanelSection>
     </>
   );
