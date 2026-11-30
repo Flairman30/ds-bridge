@@ -48,3 +48,10 @@ Verify everything with `btmon` before relying on it.
 ### Licensing note
 DS4Windows Nexus is GPL; we have **not** read its source. MIT-licensed references (DS4-Sound-Link, nefarius DS4AudioStreamer,
 ds4drv) are safer for an MIT project. A gist without a license should be treated as "facts only, write your own code".
+
+## Correcciones y datos verificados (DS4 BT audio)
+- En la captura de GIMX, tras el byte de ruta (0x02 = altavoz, 0x24 = jack) empieza el frame SBC `9C 75 19 24`; el 0x24 es parte de la cabecera SBC, no un byte fijo del report.
+- Control `0x11` (78 B): byte1 = 0xC0 | intervalo BT; byte2 = 0xA0 (reproduccion), 0xA1 (con microfono) o 0x00 (desarmado); byte3 = 0xF3 con audio / 0xF0 sin audio; bytes 6-7 vibracion; 8-10 RGB; 11-12 destello; 21-22 volumen jack; 23 microfono; 24 altavoz (maximo 0x4F); CRC32 con prefijo 0xA2 en los ultimos 4 bytes.
+- Audio `0x12` (1 frame, 142 B), `0x14` (2 frames, 270 B), `0x17` (4 frames, 462 B): byte1 = 0x40 | intervalo BT; byte2 = 0xA0 (0xA2 corta la entrada del mando); bytes 3-4 contador LE16 que avanza por frame; byte5 ruta; frames SBC desde el byte 6; CRC32 (prefijo 0xA2) al final.
+- Un fork de DS4Windows usa frames SBC de 109 B (joint stereo, bitpool 48, 16 bloques, 8 subbandas, 128 muestras) con 4 ms por frame a 32 kHz y arranque de 20 frames; otra fuente indica el mismo formato a 16 kHz (cabecera 9C 3F 30, 8 ms por frame). Con libsbc: 32 kHz da 9C 7F 30 y 16 kHz da 9C 3F 30. Sin resolver; `tools/bt_speaker.py --rate` permite probar ambas.
+- Perfil alternativo (SensePost/GIMX): 32 kHz dual channel, bitpool 25, loudness, frames de 112 B.
