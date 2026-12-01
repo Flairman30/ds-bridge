@@ -1,0 +1,41 @@
+# Compila el plugin de Decky y lo adjunta a la release cuando se publica una etiqueta vX.Y.Z.
+name: Release plugin
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Poner la version de la etiqueta en package.json
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$VERSION\"/" decky-plugin/package.json
+      - name: Compilar
+        working-directory: decky-plugin
+        run: |
+          cp ../ds_bridge.py ../99-ds-bridge.rules defaults/
+          cp ../tools/bt_speaker.py defaults/
+          cp ../LICENSE LICENSE
+          pnpm install --no-frozen-lockfile
+          pnpm run build
+      - name: Empaquetar
+        run: |
+          rm -rf stage && mkdir -p "stage/DS Bridge"
+          cp -r decky-plugin/dist decky-plugin/defaults decky-plugin/main.py decky-plugin/plugin.json decky-plugin/package.json decky-plugin/LICENSE "stage/DS Bridge/"
+          (cd stage && zip -qr ../DS-Bridge-decky.zip "DS Bridge")
+          sha256sum DS-Bridge-decky.zip > DS-Bridge-decky.zip.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            DS-Bridge-decky.zip
+            DS-Bridge-decky.zip.sha256
