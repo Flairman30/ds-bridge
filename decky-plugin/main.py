@@ -9,6 +9,7 @@ import pwd
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import urllib.request
@@ -33,12 +34,21 @@ def _clean_env():
     return env
 
 
+def _ssl_context():
+    # El Python de Decky va empaquetado y no encuentra los certificados del sistema.
+    for p in ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem",
+              "/etc/pki/tls/certs/ca-bundle.crt"):
+        if os.path.exists(p):
+            return ssl.create_default_context(cafile=p)
+    return ssl.create_default_context()
+
+
 def _http(url, limit=30 * 1024 * 1024):
     if not url.startswith("https://"):
         raise ValueError("solo se permite HTTPS")
     req = urllib.request.Request(url, headers={"User-Agent": "ds-bridge-decky",
                                                "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=25) as r:
+    with urllib.request.urlopen(req, timeout=25, context=_ssl_context()) as r:
         data = r.read(limit + 1)
     if len(data) > limit:
         raise ValueError("archivo demasiado grande")
@@ -247,9 +257,12 @@ class Plugin:
         # Mando real (no el virtual de UHID) por USB (bus 3) o Bluetooth (bus 5).
         for dev, b, vid, pid in _hid_nodes():
             if b == bus and vid == SONY and pid in (0x05C4, 0x09CC):
+                # Por USB hay que descartar nuestro mando virtual (UHID). Por Bluetooth NO:
+                # BlueZ tambien crea el mando real como UHID, y aparece bajo /virtual/.
                 real = os.path.realpath("/sys/class/hidraw/" + os.path.basename(dev))
-                if "/virtual/" not in real:
-                    return dev
+                if bus == 3 and "/virtual/" in real:
+                    continue
+                return dev
         return ""
 
     def _usb_route(self, route):

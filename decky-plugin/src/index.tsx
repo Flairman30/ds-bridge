@@ -75,7 +75,7 @@ function Content() {
       <PanelSection title="Mando">
         <PanelSectionRow>
           <Field label={pad ? (pad.kind === "ds4" ? "DualShock 4" : "DualSense") : "Mando"} focusable>
-            {pad ? "Bluetooth" : "No conectado"}
+            {pad ? "Bluetooth" : au?.bt ? "Bluetooth (bridge apagado)" : au?.usb ? "Cable USB" : "No conectado"}
           </Field>
         </PanelSectionRow>
         {pad?.battery && (
